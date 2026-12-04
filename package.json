@@ -1,0 +1,14 @@
+{
+  "name": "life-in-the-uk-reader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "upload:audio": "bash scripts/upload_r2.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.171.0"
+  }
+}

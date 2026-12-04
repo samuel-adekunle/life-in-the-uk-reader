@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+audio/
+audio_out/
+work/
+*.wav
+*.mp3
+*.m4b
+__pycache__/
+.venv/
+.DS_Store
+.env*
