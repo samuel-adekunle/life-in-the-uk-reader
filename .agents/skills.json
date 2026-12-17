@@ -1,0 +1,10 @@
+{
+  "entries": [
+    {
+      "path": "~/.gemini/config/repo-skills",
+      "include_only": [
+        "jj-vcs"
+      ]
+    }
+  ]
+}
