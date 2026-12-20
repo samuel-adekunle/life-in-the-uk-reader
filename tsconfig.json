@@ -6,6 +6,7 @@
   "files": [],
   "references": [
     { "path": "./tsconfig.worker.json" },
-    { "path": "./tsconfig.frontend.json" }
+    { "path": "./tsconfig.frontend.json" },
+    { "path": "./tsconfig.pipeline.json" }
   ]
 }

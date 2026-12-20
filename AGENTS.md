@@ -5,7 +5,7 @@ Word- and sentence-highlighted audio reader served via Cloudflare Workers Static
 ## 1. Local Development & Verification
 
 - Install dependencies: `bun install`
-- Typecheck: `bun run typecheck` (`tsc --noEmit -p tsconfig.worker.json && tsc --noEmit -p tsconfig.frontend.json`)
+- Typecheck: `bun run typecheck` (`tsc --noEmit -p tsconfig.worker.json && tsc --noEmit -p tsconfig.frontend.json && tsc --noEmit -p tsconfig.pipeline.json`)
 - Unit tests: `bun test`
 - Build frontend bundle (`frontend/app.ts` -> `public/app.js`): `bun run build`
 - Local Worker + R2 dev server: `bun run dev`

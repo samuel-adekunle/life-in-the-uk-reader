@@ -49,8 +49,8 @@ npm run deploy
 
 Audio was synthesized and word-aligned offline before publishing static JSON timings:
 
-- [`pipeline/generate_chapter_audio.py`](./pipeline/generate_chapter_audio.py): Groups structured chapter blocks into TTS chunks, synthesizes British English speech via `gemini-3.8-flash-tts` (`service_tier="flex"`), validates speaking rate (`WPM`), and packages `master.wav` into chapter-marked `.m4b` (96 kbps AAC) and `.mp3` (128 kbps) files via `ffmpeg`.
-- [`pipeline/align_chapter.py`](./pipeline/align_chapter.py): Runs chunked transcription via `gemini-3.5-transcribe` with sample-accurate silence splitting and sliding-window TPM rate pacing, monotonically aligns ASR words back onto verbatim reference blocks with `difflib.SequenceMatcher`, and writes `public/data/chapterN.json`. (In the published `v1.0.0` data, 1 of Chapter 3's 30 chunks hit the Tier 1 daily request cap and was locally aligned with `faster-whisper` `small.en`, achieving a `97.5%` reference word match.)
+- [`pipeline/generate_chapter_audio.ts`](./pipeline/generate_chapter_audio.ts): Groups structured chapter blocks into TTS chunks, synthesizes British English speech via `gemini-3.8-flash-tts` (`service_tier="flex"`), validates speaking rate (`WPM`), and packages `master.wav` into chapter-marked `.m4b` (96 kbps AAC) and `.mp3` (128 kbps) files via `ffmpeg`.
+- [`pipeline/align_chapter.ts`](./pipeline/align_chapter.ts): Runs chunked transcription via `gemini-3.5-transcribe` with sample-accurate silence splitting and sliding-window TPM rate pacing, monotonically aligns ASR words back onto verbatim reference blocks with sequence matching, and writes `public/data/chapterN.json`. (In the published `v1.0.0` data, 1 of Chapter 3's 30 chunks hit the Tier 1 daily request cap and was locally aligned with `faster-whisper` `small.en`, achieving a `97.5%` reference word match.)
 
 ## Licensing & Attribution
 

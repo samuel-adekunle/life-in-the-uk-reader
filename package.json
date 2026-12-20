@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "bun build frontend/app.ts --outfile public/app.js --target browser --minify",
-    "typecheck": "tsc --noEmit -p tsconfig.worker.json && tsc --noEmit -p tsconfig.frontend.json",
+    "typecheck": "tsc --noEmit -p tsconfig.worker.json && tsc --noEmit -p tsconfig.frontend.json && tsc --noEmit -p tsconfig.pipeline.json",
     "test": "bun test",
     "dev": "bun run build && bunx wrangler dev",
     "deploy": "bun run build && bunx wrangler deploy",
@@ -13,6 +13,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
+    "@google/genai": "^3.12.0",
     "@types/bun": "^1.5.0",
     "typescript": "^7.1.2",
     "wrangler": "^4.171.0"
