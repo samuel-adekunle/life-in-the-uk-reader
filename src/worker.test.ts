@@ -302,4 +302,29 @@ describe("worker.fetch", () => {
       expect(await normalized.text()).toBe("asset:/chapter1.mp3");
     }
   });
+
+  it("rethrows unrelated R2 errors even when message contains substring 'range'", async () => {
+    const bucket = {
+      async head(): Promise<R2Object | null> {
+        return { key: "chapter1.mp3", size: 10, httpEtag: '"e"' } as unknown as R2Object;
+      },
+      async get(): Promise<R2ObjectBody | null> {
+        throw new Error("storage arrangement failure");
+      },
+    } as unknown as R2Bucket;
+    const assets = {
+      async fetch(): Promise<Response> {
+        return new Response("ok");
+      },
+    } as unknown as Fetcher;
+
+    await expect(
+      worker.fetch(
+        new Request("https://example.com/audio/chapter1.mp3", {
+          headers: { Range: "bytes=0-3" },
+        }),
+        { AUDIO_BUCKET: bucket, ASSETS: assets },
+      ),
+    ).rejects.toThrow("storage arrangement failure");
+  });
 });

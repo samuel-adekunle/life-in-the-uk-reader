@@ -135,7 +135,10 @@ async function handleAudioRequest(request: Request, env: Env, rawKey: string): P
     object = await env.AUDIO_BUCKET.get(key, useRange ? { range: request.headers } : undefined);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes("(10039)") || msg.toLowerCase().includes("range")) {
+    if (
+      msg.includes("(10039)") ||
+      /\brange\b.*\bnot satisfiable\b|\binvalid\s+range\b|\bunsatisfiable\s+range\b/i.test(msg)
+    ) {
       const head = await env.AUDIO_BUCKET.head(key);
       if (head === null) {
         return new Response("Not Found", { status: 404 });

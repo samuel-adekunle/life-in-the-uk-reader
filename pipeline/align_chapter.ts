@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /** Forced word-level alignment for Life in the UK audiobook chapters using gemini-3.5-transcribe. */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -168,7 +169,7 @@ export interface AlignGenAIClient {
         };
         store: boolean;
       },
-      options?: { timeout_ms?: number },
+      options?: { timeout_ms?: number; retries?: { strategy: "none" } },
     ): Promise<TranscribeResponseLike>;
   };
 }
@@ -363,7 +364,43 @@ export function parseRetryAfter(errStr: string): number | null {
   if (!match) return null;
   const mins = Number(match[1] ?? "0");
   const secs = Number(match[2] ?? "0");
-  return mins * 60 + secs;
+  const total = mins * 60 + secs;
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+export function isPermanentApiError(exc: unknown): boolean {
+  if (typeof exc === "object" && exc !== null) {
+    const obj = exc as { status?: unknown; statusCode?: unknown };
+    const code =
+      typeof obj.status === "number"
+        ? obj.status
+        : typeof obj.statusCode === "number"
+          ? obj.statusCode
+          : undefined;
+    if (code === 400 || code === 401 || code === 403 || code === 404) {
+      return true;
+    }
+  }
+  const errStr = exc instanceof Error ? exc.message : String(exc);
+  return /(?:^|[^\d])(?:400|401|403|404)(?:\s+(?:bad request|unauthorized|forbidden|not found|invalid|client error)|:)|\bstatus(?:code)?[\s:=]+(?:400|401|403|404)\b|\b(?:INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED|API_KEY_INVALID)\b/i.test(
+    errStr,
+  );
+}
+
+export function writeFileAtomic(filePath: string, content: string | Uint8Array): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    if (typeof content === "string") {
+      fs.writeFileSync(tmpPath, content, "utf-8");
+    } else {
+      fs.writeFileSync(tmpPath, content);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 export function splitWavAtSilence(
@@ -452,22 +489,37 @@ export function createGenAIClient(apiKey: string): AlignGenAIClient {
       delete: (params) => sdk.files.delete(params),
     },
     interactions: {
-      create: (params, options) => sdk.interactions.create(params, options),
+      create: (params, options) =>
+        sdk.interactions.create(params, { ...options, retries: { strategy: "none" } }),
     },
   };
 }
 
 export function parseOffsetSeconds(val: unknown): number {
   if (val === null || val === undefined) return 0.0;
-  if (typeof val === "number") return val;
-  if (typeof val === "object") {
+  let parsed: number;
+  if (typeof val === "number") {
+    parsed = val;
+  } else if (typeof val === "object") {
     const maybe = val as { totalSeconds?: () => number; total_seconds?: () => number };
-    if (typeof maybe.totalSeconds === "function") return Number(maybe.totalSeconds());
-    if (typeof maybe.total_seconds === "function") return Number(maybe.total_seconds());
+    if (typeof maybe.totalSeconds === "function") {
+      parsed = Number(maybe.totalSeconds());
+    } else if (typeof maybe.total_seconds === "function") {
+      parsed = Number(maybe.total_seconds());
+    } else {
+      const s = String(val).trim();
+      const numeric = s.endsWith("s") ? s.slice(0, -1) : s;
+      parsed = Number.parseFloat(numeric);
+    }
+  } else {
+    const s = String(val).trim();
+    const numeric = s.endsWith("s") ? s.slice(0, -1) : s;
+    parsed = Number.parseFloat(numeric);
   }
-  const s = String(val).trim();
-  const numeric = s.endsWith("s") ? s.slice(0, -1) : s;
-  return Number.parseFloat(numeric);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid offset seconds: ${String(val)}`);
+  }
+  return parsed;
 }
 
 export function normalizeWord(token: string): string {
@@ -840,6 +892,9 @@ export async function transcribeSegment(params: {
         if (errLower.includes("per day") || errLower.includes("free tier") || errLower.includes("daily")) {
           throw new Error(`${segLabel} hit daily quota limit: ${errStr}`, { cause: exc });
         }
+        if (isPermanentApiError(exc)) {
+          throw new Error(`${segLabel} permanent API error: ${errStr}`, { cause: exc });
+        }
         if (attempt >= maxRetries) {
           throw new Error(`${segLabel} transcription failed after ${maxRetries + 1} tries: ${errStr}`, {
             cause: exc,
@@ -847,7 +902,9 @@ export async function transcribeSegment(params: {
         }
         const hintS = parseRetryAfter(errStr);
         const sleepS =
-          hintS !== null ? hintS + 2.0 : Math.min(60.0, 2 ** attempt + 0.5 + Math.random());
+          hintS !== null
+            ? Math.min(75.0, hintS + 2.0)
+            : Math.min(60.0, 2 ** attempt + 0.5 + Math.random());
         console.error(
           `  [RETRY ${attempt + 1}/${maxRetries}] ${segLabel}: sleeping ${sleepS.toFixed(1)}s (${errStr})`,
         );
@@ -919,11 +976,7 @@ export async function transcribeChunk(params: {
     fs.rmSync(splitDir, { recursive: true, force: true });
   }
 
-  const tmpCache = cachePath.endsWith(".json")
-    ? `${cachePath.slice(0, -5)}.json.tmp`
-    : `${cachePath}.json.tmp`;
-  fs.writeFileSync(tmpCache, `${JSON.stringify(words, null, 2)}\n`, "utf-8");
-  fs.renameSync(tmpCache, cachePath);
+  writeFileAtomic(cachePath, `${JSON.stringify(words, null, 2)}\n`);
   return words;
 }
 
@@ -1163,8 +1216,7 @@ export function updateChaptersRegistry(params: {
   entries = entries.filter((e) => e.id !== chapterId);
   entries.push(entry);
   entries.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-  fs.writeFileSync(registryPath, `${JSON.stringify(entries, null, 2)}\n`, "utf-8");
+  writeFileAtomic(registryPath, `${JSON.stringify(entries, null, 2)}\n`);
 }
 
 function parseIntFlag(raw: string, flagName: string, minValue: number): number {
@@ -1307,8 +1359,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     audioUrl,
   });
 
-  fs.mkdirSync(path.dirname(args.outJson), { recursive: true });
-  fs.writeFileSync(args.outJson, `${JSON.stringify(readerDoc)}\n`, "utf-8");
+  writeFileAtomic(args.outJson, `${JSON.stringify(readerDoc)}\n`);
   updateChaptersRegistry({
     registryPath: path.join(path.dirname(args.outJson), "chapters.json"),
     chapterId: args.chapterId,

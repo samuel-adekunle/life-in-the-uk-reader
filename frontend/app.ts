@@ -91,6 +91,9 @@ interface ReaderState {
   lastAutoScrollMs: number;
   fallbackActiveBlockEl: HTMLElement | null;
   fallbackOrigText: string;
+  loadSeq: number;
+  loadAbort: AbortController | null;
+  loadedMetaCleanup: (() => void) | null;
 }
 
 const STORAGE_COLOR_SCHEME = "color-scheme";
@@ -114,6 +117,22 @@ export function formatTime(sec: number): string {
 export function clampFontSize(px: number): number {
   if (!Number.isFinite(px)) return DEFAULT_FONT_PX;
   return Math.max(MIN_FONT_PX, Math.min(MAX_FONT_PX, px));
+}
+
+export function resolveAllowedSpeed(
+  raw: string | null,
+  allowedValues: readonly string[],
+): string {
+  if (raw === null) return "1";
+  const trimmed = raw.trim();
+  if (!trimmed) return "1";
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return "1";
+  const matched = allowedValues.find((value) => {
+    const candidate = Number(value);
+    return Number.isFinite(candidate) && candidate === parsed;
+  });
+  return matched ?? "1";
 }
 
 export function binarySearchSpan(items: readonly TimeSpan[], t: number): number {
@@ -287,6 +306,9 @@ export async function init(): Promise<void> {
     lastAutoScrollMs: 0,
     fallbackActiveBlockEl: null,
     fallbackOrigText: "",
+    loadSeq: 0,
+    loadAbort: null,
+    loadedMetaCleanup: null,
   };
 
   function getSystemScheme(): "light" | "dark" {
@@ -577,7 +599,7 @@ export async function init(): Promise<void> {
         artist: "Life in the UK Test",
       });
       navigator.mediaSession.setActionHandler("play", () => {
-        void el.audio.play();
+        void el.audio.play().catch(() => {});
       });
       navigator.mediaSession.setActionHandler("pause", () => {
         el.audio.pause();
@@ -594,13 +616,33 @@ export async function init(): Promise<void> {
     const entry = state.chapters.find((c) => c.id === chapterId) ?? state.chapters[0];
     if (!entry) return;
 
+    const loadId = ++state.loadSeq;
+    state.loadAbort?.abort();
+    const controller = new AbortController();
+    state.loadAbort = controller;
+    state.loadedMetaCleanup?.();
+    state.loadedMetaCleanup = null;
+
     el.audio.pause();
     stopRaf();
     el.article.textContent = "Loading chapter...";
 
-    const resp = await fetch(entry.dataUrl);
-    if (!resp.ok) throw new Error(`Failed to load ${entry.dataUrl}: ${resp.status}`);
-    const doc = (await resp.json()) as ChapterDocument;
+    let doc: ChapterDocument;
+    try {
+      const resp = await fetch(entry.dataUrl, { signal: controller.signal });
+      if (!resp.ok) throw new Error(`Failed to load ${entry.dataUrl}: ${resp.status}`);
+      doc = (await resp.json()) as ChapterDocument;
+    } catch (err) {
+      if (controller.signal.aborted || loadId !== state.loadSeq) {
+        return;
+      }
+      throw err;
+    }
+
+    if (loadId !== state.loadSeq || controller.signal.aborted) {
+      return;
+    }
+    state.loadAbort = null;
 
     renderDocument(doc);
     el.chapterSelect.value = entry.id;
@@ -619,24 +661,30 @@ export async function init(): Promise<void> {
     nextUrl.searchParams.set("chapter", entry.id);
     history.replaceState(null, "", nextUrl);
 
-    const savedSpeed = Number(safeGetStorage(STORAGE_SPEED) ?? "1");
-    el.speedSelect.value = String(savedSpeed);
-    el.audio.playbackRate = savedSpeed;
+    const allowedSpeeds = Array.from(el.speedSelect.options, (opt) => opt.value);
+    const speedValue = resolveAllowedSpeed(safeGetStorage(STORAGE_SPEED), allowedSpeeds);
+    const speedRate = Number(speedValue);
+    const safeSpeed = Number.isFinite(speedRate) && speedRate > 0 ? speedRate : 1;
+    el.speedSelect.value = speedValue;
+    el.audio.playbackRate = safeSpeed;
 
     const savedTime = Number(safeGetStorage(`reader:${doc.id}:time`) ?? "0");
     const initialTime = Number.isFinite(savedTime) && savedTime > 0 && savedTime < doc.duration ? savedTime : 0;
 
     syncSeekSliderUI(initialTime, doc.duration);
-    el.audio.addEventListener(
-      "loadedmetadata",
-      () => {
-        if (initialTime > 0) el.audio.currentTime = initialTime;
-        el.audio.playbackRate = Number(el.speedSelect.value || "1");
-        syncSeekSliderUI(el.audio.currentTime || initialTime, el.audio.duration || doc.duration);
-        applyActiveHighlight(el.audio.currentTime || initialTime);
-      },
-      { once: true },
-    );
+    const onLoadedMetadata = (): void => {
+      if (loadId !== state.loadSeq) return;
+      state.loadedMetaCleanup = null;
+      if (initialTime > 0) el.audio.currentTime = initialTime;
+      const nextRate = Number(el.speedSelect.value);
+      el.audio.playbackRate = Number.isFinite(nextRate) && nextRate > 0 ? nextRate : 1;
+      syncSeekSliderUI(el.audio.currentTime || initialTime, el.audio.duration || doc.duration);
+      applyActiveHighlight(el.audio.currentTime || initialTime);
+    };
+    el.audio.addEventListener("loadedmetadata", onLoadedMetadata, { once: true });
+    state.loadedMetaCleanup = () => {
+      el.audio.removeEventListener("loadedmetadata", onLoadedMetadata);
+    };
     applyActiveHighlight(initialTime);
   }
 
@@ -690,9 +738,12 @@ export async function init(): Promise<void> {
   el.fwdBtn.addEventListener("click", () => seekTo(el.audio.currentTime + 10));
 
   el.speedSelect.addEventListener("change", () => {
-    const rate = Number(el.speedSelect.value || "1");
-    el.audio.playbackRate = rate;
-    safeSetStorage(STORAGE_SPEED, String(rate));
+    const allowedSpeeds = Array.from(el.speedSelect.options, (opt) => opt.value);
+    const speedValue = resolveAllowedSpeed(el.speedSelect.value, allowedSpeeds);
+    const rate = Number(speedValue);
+    el.speedSelect.value = speedValue;
+    el.audio.playbackRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+    safeSetStorage(STORAGE_SPEED, speedValue);
   });
 
   el.sectionSelect.addEventListener("change", () => {
@@ -716,9 +767,14 @@ export async function init(): Promise<void> {
     });
   });
 
+  const endScrub = (): void => {
+    state.isScrubbing = false;
+  };
   el.seekSlider.addEventListener("pointerdown", () => {
     state.isScrubbing = true;
   });
+  window.addEventListener("pointerup", endScrub);
+  window.addEventListener("pointercancel", endScrub);
   el.seekSlider.addEventListener("input", () => {
     state.isScrubbing = true;
     const v = Number(el.seekSlider.value);
@@ -760,6 +816,7 @@ export async function init(): Promise<void> {
   });
 
   window.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = e.target instanceof Element ? e.target.tagName : undefined;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
     if (e.code === "Space") {

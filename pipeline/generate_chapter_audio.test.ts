@@ -13,12 +13,14 @@ import {
   buildMasterAndEncode,
   computeChunkHash,
   countSpokenWords,
+  createGenAIClient,
   encodeWav,
   escapeFfmeta,
   estimateCostSummary,
   formatHeadingForSpeech,
   formatUnitBlocks,
   inspectWav,
+  isPermanentApiError,
   main,
   parseCliArgs,
   parseRetryAfter,
@@ -295,6 +297,22 @@ describe("WAV inspection, master stitching, and encoding", () => {
     const ffmeta = fs.readFileSync(path.join(dir, "cache", "chapters.ffmeta"), "utf-8");
     expect(ffmeta).toContain("title=ch1\\=test");
     expect(ffmeta).toContain("title=Single");
+
+    expect(() =>
+      buildMasterAndEncode({
+        chunks,
+        chunkWavs: [w0],
+        cacheDir: path.join(dir, "cache-nan"),
+        outputDir: path.join(dir, "out-nan"),
+        outputBasename: "ch1",
+        runCommand: (cmd) => {
+          if (cmd === "ffprobe") {
+            return JSON.stringify({ chapters: [{}], format: { duration: "N/A" } });
+          }
+          return "";
+        },
+      }),
+    ).toThrow("differs from master");
   });
 });
 
@@ -450,6 +468,116 @@ describe("Mocked Gemini TTS synthesis", () => {
     ).rejects.toThrow("daily quota limit");
     expect(calls).toBe(1);
   });
+
+  test("retries corrupt WAV payload caught by inspectWav and cleans up temp files", async () => {
+    const dir = makeTempDir("tts-corrupt-wav-");
+    const outWav = path.join(dir, "chunk_000.wav");
+    // Valid RIFF header prefix, but truncated body causes inspectWav to throw
+    const badWav = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0]);
+    const goodWav = makeSilentWav(4.0);
+    let calls = 0;
+
+    const client: TtsGenAIClient = {
+      interactions: {
+        create: async () => {
+          calls += 1;
+          return { output_audio: { data: calls === 1 ? badWav : goodWav, mime_type: "audio/wav" } };
+        },
+      },
+    };
+
+    const stats = await synthesizeChunkWithRetries({
+      client,
+      model: "gemini-3.8-flash-tts",
+      voiceId: "en-gb-training-2",
+      style: "",
+      serviceTier: "flex",
+      chunk: baseChunk,
+      outWav,
+      maxRetries: 2,
+      wpmMin: 95,
+      wpmMax: 215,
+      wpmRetries: 0,
+      strictWpm: true,
+      sleepFn: async () => {},
+    });
+    expect(calls).toBe(2);
+    expect(stats.wpm).toBeCloseTo(150, 5);
+    expect(fs.readdirSync(dir)).toEqual(["chunk_000.wav"]);
+  });
+
+  test("fails fast on permanent 4xx errors without retrying", async () => {
+    const dir = makeTempDir("tts-perm-");
+    expect(isPermanentApiError({ status: 404 })).toBe(true);
+    expect(isPermanentApiError(new Error("400 Bad Request"))).toBe(true);
+    expect(isPermanentApiError(new Error("429 Too Many Requests"))).toBe(false);
+
+    let calls = 0;
+    const client: TtsGenAIClient = {
+      interactions: {
+        create: async () => {
+          calls += 1;
+          const err = new Error("Forbidden") as Error & { status: number };
+          err.status = 403;
+          throw err;
+        },
+      },
+    };
+
+    await expect(
+      synthesizeChunkWithRetries({
+        client,
+        model: "gemini-3.8-flash-tts",
+        voiceId: "en-gb-training-2",
+        style: "",
+        serviceTier: "flex",
+        chunk: baseChunk,
+        outWav: path.join(dir, "out.wav"),
+        maxRetries: 3,
+        wpmMin: 95,
+        wpmMax: 215,
+        wpmRetries: 0,
+        strictWpm: true,
+        sleepFn: async () => {},
+      }),
+    ).rejects.toThrow("permanent API error");
+    expect(calls).toBe(1);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  test("createGenAIClient disables SDK internal retries on HTTP 429", async () => {
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ error: { code: 429, message: "rate limited" } }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const client = createGenAIClient("test-key", 5);
+      await expect(
+        client.interactions.create(
+          {
+            model: "gemini-3.8-flash-tts",
+            input: [{ type: "user_input", content: [{ type: "text", text: "Hello" }] }],
+            response_format: {
+              type: "audio",
+              mime_type: "audio/wav",
+              sample_rate: SAMPLE_RATE,
+            },
+            generation_config: { speech_config: [{ voice: "en-gb-training-2" }] },
+            store: false,
+          },
+          { timeout_ms: 5_000 },
+        ),
+      ).rejects.toThrow();
+      expect(fetchCalls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 describe("CLI parsing and dry-run", () => {
@@ -473,9 +601,17 @@ describe("CLI parsing and dry-run", () => {
     expect(toggled.dryRun).toBe(true);
 
     expect(() => parseCliArgs(["--service-tier", "turbo"])).toThrow("Invalid --service-tier");
+    expect(() => parseCliArgs(["--delay=-1"])).toThrow("--delay must be >= 0");
+    expect(() => parseCliArgs(["--timeout", "0"])).toThrow("--timeout must be > 0");
+    expect(() => parseCliArgs(["--max-retries=-1"])).toThrow("--max-retries must be >= 0");
+    expect(() => parseCliArgs(["--wpm-min", "0"])).toThrow("--wpm-min must be > 0");
+    expect(() => parseCliArgs(["--wpm-min", "180", "--wpm-max", "180"])).toThrow(
+      "--wpm-max (180) must be > --wpm-min (180)",
+    );
+    expect(() => parseCliArgs(["--wpm-retries=-1"])).toThrow("--wpm-retries must be >= 0");
   });
 
-  test("main --dry-run writes chunks JSON without needing an API key", async () => {
+  test("main --dry-run does not write chunks JSON and does not require an API key", async () => {
     const dir = makeTempDir("tts-dryrun-");
     const blocksPath = path.join(dir, "blocks.json");
     const chunksPath = path.join(dir, "chunks.json");
@@ -492,8 +628,7 @@ describe("CLI parsing and dry-run", () => {
       console.log = origLog;
     }
 
-    const written = JSON.parse(fs.readFileSync(chunksPath, "utf-8")) as TtsChunk[];
-    expect(written).toHaveLength(1);
+    expect(fs.existsSync(chunksPath)).toBe(false);
     expect(logs.join("\n")).toContain("DRY RUN: model=gemini-3.8-flash-tts service_tier=flex");
   });
 });

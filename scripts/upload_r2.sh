@@ -41,7 +41,15 @@ resolve_chapter_file() {
   return 1
 }
 
-npx wrangler r2 bucket create "$BUCKET_NAME" >/dev/null 2>&1 || true
+if ! create_err="$(bunx wrangler r2 bucket create "$BUCKET_NAME" 2>&1)"; then
+  if printf '%s' "$create_err" | grep -qiE 'already exists|\b10004\b'; then
+    echo "Bucket $BUCKET_NAME already exists; continuing."
+  else
+    echo "Error: failed to create or access R2 bucket $BUCKET_NAME:" >&2
+    printf '%s\n' "$create_err" >&2
+    exit 1
+  fi
+fi
 
 for ext in mp3 m4b; do
   if [ "$ext" = "mp3" ]; then
@@ -53,7 +61,7 @@ for ext in mp3 m4b; do
     src_file="$(resolve_chapter_file "$n" "$ext")"
     key="chapter${n}.${ext}"
     echo "Uploading $key <- $src_file ($mime)"
-    npx wrangler r2 object put "${BUCKET_NAME}/${key}" \
+    bunx wrangler r2 object put "${BUCKET_NAME}/${key}" \
       --file "$src_file" \
       --content-type "$mime" \
       --cache-control "public, max-age=31536000, immutable" \

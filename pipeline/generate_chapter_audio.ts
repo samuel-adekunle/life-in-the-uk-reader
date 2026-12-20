@@ -127,7 +127,7 @@ export interface TtsGenAIClient {
   interactions: {
     create(
       params: TtsInteractionRequest,
-      options?: { timeout_ms?: number },
+      options?: { timeout_ms?: number; retries?: { strategy: "none" } },
     ): Promise<TtsInteractionResponse>;
   };
 }
@@ -212,7 +212,8 @@ export function createGenAIClient(apiKey: string, timeoutSec: number = 600.0): T
   });
   return {
     interactions: {
-      create: (params, options) => sdk.interactions.create(params, options),
+      create: (params, options) =>
+        sdk.interactions.create(params, { ...options, retries: { strategy: "none" } }),
     },
   };
 }
@@ -679,7 +680,43 @@ export function parseRetryAfter(errStr: string): number | null {
   if (!match) return null;
   const mins = Number(match[1] ?? "0");
   const secs = Number(match[2] ?? "0");
-  return mins * 60 + secs;
+  const total = mins * 60 + secs;
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+export function isPermanentApiError(exc: unknown): boolean {
+  if (typeof exc === "object" && exc !== null) {
+    const obj = exc as { status?: unknown; statusCode?: unknown };
+    const code =
+      typeof obj.status === "number"
+        ? obj.status
+        : typeof obj.statusCode === "number"
+          ? obj.statusCode
+          : undefined;
+    if (code === 400 || code === 401 || code === 403 || code === 404) {
+      return true;
+    }
+  }
+  const errStr = exc instanceof Error ? exc.message : String(exc);
+  return /(?:^|[^\d])(?:400|401|403|404)(?:\s+(?:bad request|unauthorized|forbidden|not found|invalid|client error)|:)|\bstatus(?:code)?[\s:=]+(?:400|401|403|404)\b|\b(?:INVALID_ARGUMENT|UNAUTHENTICATED|PERMISSION_DENIED|API_KEY_INVALID)\b/i.test(
+    errStr,
+  );
+}
+
+export function writeFileAtomic(filePath: string, content: string | Uint8Array): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    if (typeof content === "string") {
+      fs.writeFileSync(tmpPath, content, "utf-8");
+    } else {
+      fs.writeFileSync(tmpPath, content);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 /** Escape non-ASCII code units as \uxxxx to match Python json.dumps(..., sort_keys=True). */
@@ -861,91 +898,103 @@ export async function synthesizeChunkWithRetries(params: {
   }
 
   let wpmAttempt = 0;
-  const tmpWav = outWav.endsWith(".wav") ? `${outWav.slice(0, -4)}.wav.tmp` : `${outWav}.wav.tmp`;
+  const tmpWav = `${outWav}.${process.pid}.${crypto.randomUUID()}.tmp`;
 
-  while (true) {
-    let wavBytes: Uint8Array = new Uint8Array(0);
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const request: TtsInteractionRequest = {
-          model,
-          input: [{ type: "user_input", content: [textItem] }],
-          response_format: {
-            type: "audio",
-            mime_type: "audio/wav",
-            sample_rate: SAMPLE_RATE,
-          },
-          generation_config: { speech_config: [{ voice: voiceId }] },
-          store: false,
-        };
-        if (serviceTier !== "standard") {
-          request.service_tier = serviceTier;
-        }
-        const interaction = await client.interactions.create(request, {
-          timeout_ms: Math.trunc(timeoutSec * 1000),
-        });
-        const rawData = interaction.output_audio?.data;
-        if (!rawData) {
-          throw new Error("Empty output_audio returned by Gemini TTS");
-        }
-        wavBytes =
-          typeof rawData === "string"
-            ? new Uint8Array(Buffer.from(rawData, "base64"))
-            : rawData;
-        if (!hasRiffHeader(wavBytes)) {
-          throw new Error("Decoded audio payload is missing RIFF WAV header");
-        }
-        break;
-      } catch (exc) {
-        const errStr = exc instanceof Error ? exc.message : String(exc);
-        const errLower = errStr.toLowerCase();
-        if (errLower.includes("per day") || errLower.includes("free tier") || errLower.includes("daily")) {
-          throw new Error(`${chunk.chunk_id} hit daily quota limit: ${errStr}`, { cause: exc });
-        }
-        if (attempt >= maxRetries) {
-          throw new Error(`${chunk.chunk_id} failed after ${maxRetries + 1} attempts: ${errStr}`, {
-            cause: exc,
+  try {
+    while (true) {
+      let stats: WavStats | null = null;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const request: TtsInteractionRequest = {
+            model,
+            input: [{ type: "user_input", content: [textItem] }],
+            response_format: {
+              type: "audio",
+              mime_type: "audio/wav",
+              sample_rate: SAMPLE_RATE,
+            },
+            generation_config: { speech_config: [{ voice: voiceId }] },
+            store: false,
+          };
+          if (serviceTier !== "standard") {
+            request.service_tier = serviceTier;
+          }
+          const interaction = await client.interactions.create(request, {
+            timeout_ms: Math.trunc(timeoutSec * 1000),
           });
+          const rawData = interaction.output_audio?.data;
+          if (!rawData) {
+            throw new Error("Empty output_audio returned by Gemini TTS");
+          }
+          const wavBytes =
+            typeof rawData === "string"
+              ? new Uint8Array(Buffer.from(rawData, "base64"))
+              : rawData;
+          if (!hasRiffHeader(wavBytes)) {
+            throw new Error("Decoded audio payload is missing RIFF WAV header");
+          }
+          fs.mkdirSync(path.dirname(outWav), { recursive: true });
+          fs.writeFileSync(tmpWav, wavBytes);
+          stats = inspectWav(tmpWav, chunk.spoken_words);
+          break;
+        } catch (exc) {
+          fs.rmSync(tmpWav, { force: true });
+          const errStr = exc instanceof Error ? exc.message : String(exc);
+          const errLower = errStr.toLowerCase();
+          if (errLower.includes("per day") || errLower.includes("free tier") || errLower.includes("daily")) {
+            throw new Error(`${chunk.chunk_id} hit daily quota limit: ${errStr}`, { cause: exc });
+          }
+          if (isPermanentApiError(exc)) {
+            throw new Error(`${chunk.chunk_id} permanent API error: ${errStr}`, { cause: exc });
+          }
+          if (attempt >= maxRetries) {
+            throw new Error(`${chunk.chunk_id} failed after ${maxRetries + 1} attempts: ${errStr}`, {
+              cause: exc,
+            });
+          }
+          const hintS = parseRetryAfter(errStr);
+          const sleepS =
+            hintS !== null
+              ? Math.min(75.0, hintS + 2.0)
+              : Math.min(60.0, 2 ** attempt + 0.3 + Math.random() * 0.9);
+          console.error(
+            `  [RETRY ${attempt + 1}/${maxRetries}] ${chunk.chunk_id}: ${errStr}; sleeping ${sleepS.toFixed(1)}s`,
+          );
+          await sleepFn(sleepS);
         }
-        const hintS = parseRetryAfter(errStr);
-        const sleepS =
-          hintS !== null
-            ? Math.min(75.0, hintS + 2.0)
-            : Math.min(60.0, 2 ** attempt + 0.3 + Math.random() * 0.9);
-        console.error(
-          `  [RETRY ${attempt + 1}/${maxRetries}] ${chunk.chunk_id}: ${errStr}; sleeping ${sleepS.toFixed(1)}s`,
-        );
-        await sleepFn(sleepS);
       }
-    }
 
-    fs.mkdirSync(path.dirname(outWav), { recursive: true });
-    fs.writeFileSync(tmpWav, wavBytes);
-    const stats = inspectWav(tmpWav, chunk.spoken_words);
-    const wpm = stats.wpm;
+      if (!stats) {
+        throw new Error(`${chunk.chunk_id} failed to produce valid audio stats`);
+      }
 
-    if (wpm >= wpmMin && wpm <= wpmMax) {
+      const wpm = stats.wpm;
+
+      if (wpm >= wpmMin && wpm <= wpmMax) {
+        fs.renameSync(tmpWav, outWav);
+        return stats;
+      }
+
+      const msg = `${chunk.chunk_id} WPM=${wpm.toFixed(1)} outside [${wpmMin}, ${wpmMax}] (words=${chunk.spoken_words}, dur=${stats.duration_sec.toFixed(1)}s)`;
+      if (wpmAttempt < wpmRetries) {
+        wpmAttempt += 1;
+        console.error(`  [WARN] ${msg}; regenerating (${wpmAttempt}/${wpmRetries})...`);
+        fs.rmSync(tmpWav, { force: true });
+        await sleepFn(1.5);
+        continue;
+      }
+
+      if (strictWpm) {
+        fs.rmSync(tmpWav, { force: true });
+        throw new Error(`${msg} after ${wpmRetries} WPM retries`);
+      }
+
+      console.error(`  [WARN] Keeping flagged audio: ${msg}`);
       fs.renameSync(tmpWav, outWav);
-      return stats;
+      return { ...stats, wpm_flagged: true };
     }
-
-    const msg = `${chunk.chunk_id} WPM=${wpm.toFixed(1)} outside [${wpmMin}, ${wpmMax}] (words=${chunk.spoken_words}, dur=${stats.duration_sec.toFixed(1)}s)`;
-    if (wpmAttempt < wpmRetries) {
-      wpmAttempt += 1;
-      console.error(`  [WARN] ${msg}; regenerating (${wpmAttempt}/${wpmRetries})...`);
-      fs.rmSync(tmpWav, { force: true });
-      await sleepFn(1.5);
-      continue;
-    }
-
-    if (strictWpm) {
-      fs.rmSync(tmpWav, { force: true });
-      throw new Error(`${msg} after ${wpmRetries} WPM retries`);
-    }
-
-    console.error(`  [WARN] Keeping flagged audio: ${msg}`);
-    fs.renameSync(tmpWav, outWav);
-    return { ...stats, wpm_flagged: true };
+  } finally {
+    fs.rmSync(tmpWav, { force: true });
   }
 }
 
@@ -1086,7 +1135,7 @@ export function buildMasterAndEncode(params: {
     chunks,
     chunkWavs,
   );
-  fs.writeFileSync(masterWav, masterWavBytes);
+  writeFileAtomic(masterWav, masterWavBytes);
 
   const metaLines = [
     ";FFMETADATA1",
@@ -1105,7 +1154,7 @@ export function buildMasterAndEncode(params: {
       "",
     );
   }
-  fs.writeFileSync(ffmetaPath, metaLines.join("\n"), "utf-8");
+  writeFileAtomic(ffmetaPath, metaLines.join("\n"));
 
   fs.mkdirSync(outputDir, { recursive: true });
   const outM4b = path.join(outputDir, `${outputBasename}.m4b`);
@@ -1182,9 +1231,9 @@ export function buildMasterAndEncode(params: {
         `${path.basename(finalFile)}: expected ${expectedChapters} chapters, got ${chCount}`,
       );
     }
-    if (Math.abs(durS - masterDur) > 0.5) {
+    if (!Number.isFinite(durS) || Math.abs(durS - masterDur) > 0.5) {
       throw new Error(
-        `${path.basename(finalFile)}: duration ${durS.toFixed(2)}s differs from master ${masterDur.toFixed(2)}s by >0.5s`,
+        `${path.basename(finalFile)}: duration ${String(info.format?.duration ?? "missing")}s differs from master ${masterDur.toFixed(2)}s by >0.5s`,
       );
     }
   }
@@ -1325,6 +1374,20 @@ export function parseCliArgs(argv: string[] = process.argv.slice(2)): TtsCliOpti
     throw new Error(`Invalid --service-tier: ${tierRaw} (expected "flex" or "standard")`);
   }
 
+  const delay = parseFloatFlag(values.delay, "--delay");
+  const timeout = parseFloatFlag(values.timeout, "--timeout");
+  const maxRetries = parseIntFlag(values["max-retries"], "--max-retries");
+  const wpmMin = parseFloatFlag(values["wpm-min"], "--wpm-min");
+  const wpmMax = parseFloatFlag(values["wpm-max"], "--wpm-max");
+  const wpmRetries = parseIntFlag(values["wpm-retries"], "--wpm-retries");
+
+  if (delay < 0) throw new Error(`--delay must be >= 0, got ${delay}`);
+  if (timeout <= 0) throw new Error(`--timeout must be > 0, got ${timeout}`);
+  if (maxRetries < 0) throw new Error(`--max-retries must be >= 0, got ${maxRetries}`);
+  if (wpmMin <= 0) throw new Error(`--wpm-min must be > 0, got ${wpmMin}`);
+  if (wpmMax <= wpmMin) throw new Error(`--wpm-max (${wpmMax}) must be > --wpm-min (${wpmMin})`);
+  if (wpmRetries < 0) throw new Error(`--wpm-retries must be >= 0, got ${wpmRetries}`);
+
   return {
     chapterId: values["chapter-id"],
     blocksJson: values["blocks-json"],
@@ -1338,12 +1401,12 @@ export function parseCliArgs(argv: string[] = process.argv.slice(2)): TtsCliOpti
     style: values.style,
     serviceTier: tierRaw,
     fixSourceTypos,
-    delay: parseFloatFlag(values.delay, "--delay"),
-    timeout: parseFloatFlag(values.timeout, "--timeout"),
-    maxRetries: parseIntFlag(values["max-retries"], "--max-retries"),
-    wpmMin: parseFloatFlag(values["wpm-min"], "--wpm-min"),
-    wpmMax: parseFloatFlag(values["wpm-max"], "--wpm-max"),
-    wpmRetries: parseIntFlag(values["wpm-retries"], "--wpm-retries"),
+    delay,
+    timeout,
+    maxRetries,
+    wpmMin,
+    wpmMax,
+    wpmRetries,
     strictWpm,
     force: values.force,
     help: values.help,
@@ -1396,13 +1459,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
   const blocks = JSON.parse(fs.readFileSync(args.blocksJson, "utf-8")) as SourceBlock[];
   const chunks = buildChunks(blocks, args.fixSourceTypos);
-  fs.mkdirSync(path.dirname(args.chunksJson), { recursive: true });
-  fs.writeFileSync(args.chunksJson, `${JSON.stringify(chunks, null, 2)}\n`, "utf-8");
 
   if (args.dryRun) {
     printDryRunSummary(chunks, args.model, args.serviceTier);
     return;
   }
+
+  writeFileAtomic(args.chunksJson, `${JSON.stringify(chunks, null, 2)}\n`);
 
   const apiKey = resolveApiKey();
   if (!apiKey) {
@@ -1475,7 +1538,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
 
     manifest[cid] = { hash: cHash, ...stats };
-    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
+    writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     console.log(
       `  OK ${cid}: ${stats.duration_sec.toFixed(1)}s (${stats.wpm.toFixed(1)} WPM)`,
     );

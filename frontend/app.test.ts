@@ -5,6 +5,7 @@ import {
   findBlockIndexAtTime,
   findWordTimeAtOffset,
   formatTime,
+  resolveAllowedSpeed,
   resolveHighlightTarget,
   type ReaderBlock,
 } from "./app";
@@ -64,6 +65,27 @@ describe("clampFontSize", () => {
     expect(clampFontSize(20)).toBe(20);
     expect(clampFontSize(40)).toBe(28);
     expect(clampFontSize(Number.NaN)).toBe(18);
+  });
+});
+
+describe("resolveAllowedSpeed", () => {
+  const allowed = ["0.75", "1", "1.25", "1.5", "1.75", "2"];
+
+  it("accepts matching option values and numeric equivalents", () => {
+    expect(resolveAllowedSpeed("1.5", allowed)).toBe("1.5");
+    expect(resolveAllowedSpeed("1.0", allowed)).toBe("1");
+    expect(resolveAllowedSpeed(" 2.0 ", allowed)).toBe("2");
+  });
+
+  it("defaults corrupted or unsupported values to 1", () => {
+    expect(resolveAllowedSpeed(null, allowed)).toBe("1");
+    expect(resolveAllowedSpeed("", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("   ", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("NaN", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("Infinity", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("0", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("3.5", allowed)).toBe("1");
+    expect(resolveAllowedSpeed("fast", allowed)).toBe("1");
   });
 });
 

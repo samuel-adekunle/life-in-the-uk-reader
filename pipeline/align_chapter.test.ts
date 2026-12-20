@@ -13,9 +13,11 @@ import {
   alignChunkWords,
   buildAlignedReaderJson,
   computeChunkOffsets,
+  createGenAIClient,
   encodeWav,
   extractWordAnnotations,
   getMatchingBlocks,
+  isPermanentApiError,
   normalizeWord,
   parseCliArgs,
   parseOffsetSeconds,
@@ -171,12 +173,15 @@ describe("Chunk offsets, text normalization, and sentence splitting", () => {
     ]);
   });
 
-  test("parseOffsetSeconds and parseRetryAfter parse supported formats", () => {
+  test("parseOffsetSeconds and parseRetryAfter parse supported formats and reject non-finite values", () => {
     expect(parseOffsetSeconds(null)).toBe(0);
     expect(parseOffsetSeconds(1.5)).toBe(1.5);
     expect(parseOffsetSeconds("2.345s")).toBe(2.345);
     expect(parseOffsetSeconds({ total_seconds: () => 4.2 })).toBe(4.2);
     expect(parseOffsetSeconds({ totalSeconds: () => 7.1 })).toBe(7.1);
+    expect(() => parseOffsetSeconds("not-a-number")).toThrow("Invalid offset seconds");
+    expect(() => parseOffsetSeconds(Number.NaN)).toThrow("Invalid offset seconds");
+    expect(() => parseOffsetSeconds(Number.POSITIVE_INFINITY)).toThrow("Invalid offset seconds");
 
     expect(parseRetryAfter("Please retry in 1m12.5s.")).toBeCloseTo(72.5, 5);
     expect(parseRetryAfter("retry in 8.2s")).toBeCloseTo(8.2, 5);
@@ -500,6 +505,127 @@ describe("SlidingTPMPacer and mocked Gemini transcription", () => {
     ).rejects.toThrow("daily quota limit");
     expect(calls).toBe(1);
     expect(deleted).toEqual(["files/q1"]);
+  });
+
+  test("transcribeSegment fails fast on permanent 4xx errors and caps retry-after sleep at 75s", async () => {
+    const dir = makeTempDir("align-perm-");
+    const wavPath = path.join(dir, "seg.wav");
+    fs.writeFileSync(wavPath, makeSineWavBytes(SAMPLE_RATE));
+
+    expect(isPermanentApiError({ status: 400, message: "bad" })).toBe(true);
+    expect(isPermanentApiError(new Error("403 Forbidden"))).toBe(true);
+    expect(isPermanentApiError(new Error("404 Not Found"))).toBe(true);
+    expect(isPermanentApiError(new Error("429 Too Many Requests"))).toBe(false);
+
+    let permCalls = 0;
+    const permClient: AlignGenAIClient = {
+      files: {
+        upload: async () => ({ uri: "uri://x", mimeType: "audio/mp3", name: "files/p1" }),
+        delete: async () => {},
+      },
+      interactions: {
+        create: async () => {
+          permCalls += 1;
+          const err = new Error("Request rejected") as Error & { status: number };
+          err.status = 401;
+          throw err;
+        },
+      },
+    };
+
+    await expect(
+      transcribeSegment({
+        client: permClient,
+        segLabel: "chunk_perm",
+        wavPath,
+        pacer: new SlidingTPMPacer(),
+        maxRetries: 3,
+        ffmpegRunner: (args) => {
+          const outPath = args[args.length - 1];
+          if (outPath) fs.writeFileSync(outPath, "fake-mp3");
+        },
+      }),
+    ).rejects.toThrow("permanent API error");
+    expect(permCalls).toBe(1);
+
+    const sleeps: number[] = [];
+    let capCalls = 0;
+    const capClient: AlignGenAIClient = {
+      files: {
+        upload: async () => ({ uri: "uri://x", mimeType: "audio/mp3", name: "files/c1" }),
+        delete: async () => {},
+      },
+      interactions: {
+        create: async () => {
+          capCalls += 1;
+          if (capCalls === 1) {
+            throw new Error("429 Please retry in 5m0s.");
+          }
+          return {
+            steps: [
+              {
+                content: [
+                  {
+                    annotations: [
+                      { type: "word_info", text: "Ok", start_offset: "0.1s", end_offset: "0.3s" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        },
+      },
+    };
+
+    await transcribeSegment({
+      client: capClient,
+      segLabel: "chunk_cap",
+      wavPath,
+      pacer: new SlidingTPMPacer(10000, 60, () => 0, async () => {}),
+      sleepFn: async (s) => {
+        sleeps.push(s);
+      },
+      ffmpegRunner: (args) => {
+        const outPath = args[args.length - 1];
+        if (outPath) fs.writeFileSync(outPath, "fake-mp3");
+      },
+    });
+    expect(sleeps).toEqual([75]);
+  });
+
+  test("createGenAIClient disables SDK internal retries on HTTP 429", async () => {
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({ error: { code: 429, message: "rate limited" } }),
+        { status: 429, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const client = createGenAIClient("test-key");
+      await expect(
+        client.interactions.create(
+          {
+            model: "gemini-3.5-transcribe",
+            input: [{ type: "audio", uri: "https://example.com/a.mp3", mime_type: "audio/mp3" }],
+            generation_config: {
+              transcription_config: {
+                language_codes: ["en-GB"],
+                mode: { type: "verbatim", timestamp_granularities: ["word"] },
+              },
+            },
+            store: false,
+          },
+          { timeout_ms: 5_000 },
+        ),
+      ).rejects.toThrow();
+      expect(fetchCalls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   test("transcribeChunk reads existing JSON cache without invoking client", async () => {
