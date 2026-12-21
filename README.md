@@ -7,8 +7,8 @@ Word- and sentence-highlighted audio reader and chapter-marked audiobooks for al
 
 ## Features
 
-- **Synchronized Word & Sentence Highlighting:** Uses the CSS Custom Highlight API (`CSS.highlights`) with a `DOM` fallback for browsers without Custom Highlight support, synchronized cleanly to audio playback via `requestAnimationFrame`.
-- **Click-to-Seek & Chapter Navigation:** Tap or click any word or sentence to jump playback directly there, jump across sections via the chapter dropdown, and resume automatically per chapter from `localStorage` or `?chapter=<id>`.
+- **Synchronized Word & Sentence Highlighting:** Uses the CSS Custom Highlight API (`CSS.highlights`) for word and sentence highlighting with a sentence-level DOM `<mark>` fallback for browsers without Custom Highlight support, synchronized cleanly to audio playback via `requestAnimationFrame`.
+- **Click-to-Seek & Chapter Navigation:** Tap or click any word or sentence to jump playback directly there, switch chapters via the chapter dropdown, jump across sections via the section dropdown, and resume automatically per chapter from `localStorage` or `?chapter=<id>`.
 - **Listening Ergonomics:** Adjustable playback speed (`0.75x` to `2.0x`), configurable text size (`A-` / `A+`), light and dark themes, auto-follow toggle with scroll pause recovery, keyboard shortcuts (`Space`, `Left`/`Right` arrows, `F`), and OS lock-screen controls via `navigator.mediaSession`.
 - **Audiobook Downloads:** Direct `M4B` download button in the top bar for chapter-marked 96 kbps AAC audiobooks compatible with Apple Books and Pocket Casts.
 
@@ -25,12 +25,12 @@ The application splits static reader assets from large audio binaries so everyth
    ```bash
    bun install
    ```
-2. Download the `.mp3` and `.m4b` files from [Release `v1.0.0`](https://github.com/samuel-adekunle/life-in-the-uk-reader/releases/tag/v1.0.0) into `./audio/`, then seed local R2 storage for Miniflare:
+2. Download the `.mp3` and `.m4b` files from [Release `v1.0.0`](https://github.com/samuel-adekunle/life-in-the-uk-reader/releases/tag/v1.0.0) into `./audio/` and rename each asset to `chapter1.mp3`..`chapter5.mp3` and `chapter1.m4b`..`chapter5.m4b` (GitHub Release asset filenames replace spaces with dots, e.g. `Life.in.the.UK.-.Chapter.1.The.Values.and.Principles.of.the.UK.mp3`, which `scripts/upload_r2.sh` does not currently match), then seed local R2 storage for Miniflare:
    ```bash
    bunx wrangler r2 object put life-in-the-uk-audio/chapter1.mp3 --file ./audio/chapter1.mp3 --content-type audio/mpeg --local
    bunx wrangler r2 object put life-in-the-uk-audio/chapter1.m4b --file ./audio/chapter1.m4b --content-type audio/mp4 --local
    ```
-   *(Repeat for Chapters 2 through 5 using either `chapterN.ext` or the full release filename.)*
+   *(Repeat for Chapters 2 through 5.)*
 3. Build, verify, and start the local Worker and R2 dev server:
    ```bash
    bun run typecheck && bun test
