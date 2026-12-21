@@ -30,7 +30,7 @@ resolve_chapter_file() {
   local matches=()
   while IFS= read -r -d '' match; do
     matches+=("$match")
-  done < <(find "$AUDIO_DIR" -maxdepth 1 -type f -name "Life in the UK - Chapter ${chapter_num} (*).${ext}" -print0)
+  done < <(find "$AUDIO_DIR" -maxdepth 1 -type f \( -name "Life in the UK - Chapter ${chapter_num} (*).${ext}" -o -name "Life.in.the.UK.-.Chapter.${chapter_num}.*.${ext}" \) -print0)
 
   if [ "${#matches[@]}" -eq 1 ]; then
     printf '%s\n' "${matches[0]}"

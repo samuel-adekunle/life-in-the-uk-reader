@@ -25,7 +25,7 @@ The application splits static reader assets from large audio binaries so everyth
    ```bash
    bun install
    ```
-2. Download the `.mp3` and `.m4b` files from [Release `v1.0.0`](https://github.com/samuel-adekunle/life-in-the-uk-reader/releases/tag/v1.0.0) into `./audio/` and rename each asset to `chapter1.mp3`..`chapter5.mp3` and `chapter1.m4b`..`chapter5.m4b` (GitHub Release asset filenames replace spaces with dots, e.g. `Life.in.the.UK.-.Chapter.1.The.Values.and.Principles.of.the.UK.mp3`, which `scripts/upload_r2.sh` does not currently match), then seed local R2 storage for Miniflare:
+2. Download the `.mp3` and `.m4b` files from [Release `v1.0.0`](https://github.com/samuel-adekunle/life-in-the-uk-reader/releases/tag/v1.0.0) into `./audio/`, then seed local R2 storage for Miniflare (passing the downloaded filename or renaming to `chapterN.ext`; `bun run upload:audio ./audio` accepts `chapterN.ext`, space-separated, and GitHub Release `v1.0.0` dotted filenames automatically):
    ```bash
    bunx wrangler r2 object put life-in-the-uk-audio/chapter1.mp3 --file ./audio/chapter1.mp3 --content-type audio/mpeg --local
    bunx wrangler r2 object put life-in-the-uk-audio/chapter1.m4b --file ./audio/chapter1.m4b --content-type audio/mp4 --local
